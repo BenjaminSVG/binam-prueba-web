@@ -1,0 +1,81 @@
+name: Expire Binam Data publication
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+permissions:
+  contents: write
+  pages: write
+concurrency: binam-expiry
+jobs:
+  expire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the publication deadline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          ref=refs/heads/gh-pages
+          read_api() {
+            local response
+            if response=$(gh api --include "$1" 2>/dev/null); then
+              printf '%s\n' "$response" | sed '1,/^\r\?$/d'
+            elif [[ "$response" =~ ^HTTP/[^[:space:]]+[[:space:]]404[[:space:]] ]]; then
+              return 0
+            else
+              return 1
+            fi
+          }
+          head=$(read_api "$repo/git/ref/heads/gh-pages" | jq -r '.object.sha')
+          [[ -n "$head" ]] || exit 0
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]]
+          deadline=$(read_api "$repo/contents/.binam-expires-at?ref=$head" | jq -r '.content | gsub("\\s"; "") | @base64d')
+          [[ -n "$deadline" ]] || exit 0
+          # sin "|| exit", set -e no corta una lista && y el texto del archivo llegaría a la aritmética
+          [[ "$deadline" =~ ^[1-9][0-9]{0,11}$ ]] || exit 1
+          (( deadline <= 253402300799 )) || exit 1
+          now=$(date +%s)
+          message='Expire report with Binam Data'
+
+          setup_git() {
+            cd "$(mktemp -d)"
+            git init -q
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+            gh auth setup-git --hostname github.com
+          }
+          if (( now < deadline )); then
+            # Scheduled runs alone don't reset GitHub's 60-day inactivity timer.
+            (( deadline - now > 15 * 86400 )) || exit 0
+            [[ "$GITHUB_REF" == refs/heads/* && "$GITHUB_REF" != "$ref" ]]
+            latest=$(gh api "$repo/commits?per_page=1" --jq '.[0].commit.committer.date')
+            (( now - $(date -d "$latest" +%s) >= 30 * 86400 )) || exit 0
+            setup_git
+            git fetch --depth=1 origin "$GITHUB_REF"
+            tip=$(git rev-parse FETCH_HEAD)
+            tree=$(git rev-parse 'FETCH_HEAD^{tree}')
+            commit=$(git commit-tree "$tree" -p "$tip" -m 'Keep Binam Data expiration scheduled')
+            git push origin "$commit:$GITHUB_REF"
+            exit 0
+          fi
+
+          if [[ "$(gh api "$repo/git/commits/$head" --jq .message)" != "$message" ]]; then
+            setup_git
+            printf '%s' '<!doctype html><meta charset="utf-8"><title>Binam Data</title><h1 lang="es">Este informe caducó</h1><p lang="en">This report has expired.</p>' > index.html
+            printf '%s' "$deadline" > .binam-expires-at
+            touch .nojekyll
+            git add -f -- index.html .binam-expires-at .nojekyll
+            commit=$(git commit-tree "$(git write-tree)" -m "$message")
+            git push --force-with-lease="$ref:$head" origin "$commit:$ref"
+            head="$commit"
+          fi
+
+          latest=$(read_api "$repo/pages/builds/latest" | jq -r '.commit + ":" + .status')
+          case "$latest" in
+            "$head:built"|"$head:building"|"$head:queued") exit 0 ;;
+          esac
+          gh api -X POST "$repo/pages/builds"
